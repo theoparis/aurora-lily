@@ -192,6 +192,10 @@ pub struct MoeWeights {
     /// a pass can have misses resolved before it reads the slab.
     pub cache:
         Option<(std::rc::Rc<crate::qwen4exp::expert_cache::ExpertCacheLink>, usize)>,
+    /// On discrete GPUs with host-RAM-spilled GGUF experts: executes the
+    /// routed experts directly on the host CPU at DDR5 bandwidth instead of
+    /// streaming them over PCIe.
+    pub cpu_moe: Option<std::rc::Rc<crate::cpu_moe::CpuMoeRunner>>,
     pub shared: MlpWeights,
     /// `[1, h]`, sigmoid-gating the shared expert's output.
     pub shared_gate: LinearWeights,

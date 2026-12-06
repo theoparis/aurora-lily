@@ -6,7 +6,7 @@
 use anyhow::{Result, ensure};
 
 use crate::kernels::elementwise::{
-    gather_rows_bf16, silu_mul_bf16, silu_mul_rows_bf16, split_cols_bf16,
+    copy_words, gather_rows_bf16, silu_mul_bf16, silu_mul_rows_bf16, split_cols_bf16,
 };
 use crate::kernels::{moe, quant, qwen_gguf, skinny};
 use crate::metal::{ComputePass, MetalContext};
@@ -399,20 +399,35 @@ pub(crate) struct MoeScratch {
     pub act: Tensor,
     pub shared_out: Tensor,
     pub shared_gate: Tensor,
+    /// `HOST_CACHED` staging for `io.x`/`io.out` on discrete GPUs with CPU MoE offload.
+    pub cpu_staging: Option<crate::cpu_moe::CpuMoeStaging>,
 }
 
 impl MoeScratch {
     pub fn new(ctx: &MetalContext, dims: &MoeDims) -> Result<Self> {
         let (e, k, i, h) =
             (dims.num_experts, dims.top_k, dims.moe_intermediate, dims.hidden);
+        let host_moe = ctx.has_host_spill_memory() && crate::cpu_moe::enabled();
+        let alloc = |shape: &[usize], dt: DType| {
+            if host_moe {
+                Tensor::zeros_host(ctx, shape, dt)
+            } else {
+                Tensor::zeros(ctx, shape, dt)
+            }
+        };
         Ok(Self {
             router_logits: Tensor::zeros(ctx, &[e], DType::F32)?,
-            indices: Tensor::zeros(ctx, &[k], DType::U32)?,
+            indices: alloc(&[k], DType::U32)?,
             slots: Tensor::zeros(ctx, &[k], DType::U32)?,
-            scores: Tensor::zeros(ctx, &[k], DType::F32)?,
+            scores: alloc(&[k], DType::F32)?,
             act: Tensor::zeros(ctx, &[k, i], DType::BF16)?,
-            shared_out: Tensor::zeros(ctx, &[h], DType::BF16)?,
-            shared_gate: Tensor::zeros(ctx, &[1], DType::F32)?,
+            shared_out: alloc(&[h], DType::BF16)?,
+            shared_gate: alloc(&[1], DType::F32)?,
+            cpu_staging: if host_moe {
+                Some(crate::cpu_moe::CpuMoeStaging::new_decode(ctx, h)?)
+            } else {
+                None
+            },
         })
     }
 }
@@ -462,6 +477,8 @@ pub(crate) struct PrefillMoeScratch {
     /// `tile`/`tile_capacity` in [`Self::chunk`]; `prefill_moe` re-checks it
     /// against the fixed shipped policy (the desync guard).
     pub route: quant::MoeRoute,
+    /// `HOST_CACHED` staging for `io.x`/`io.out` on discrete GPUs with CPU MoE offload.
+    pub cpu_staging: Option<crate::cpu_moe::CpuMoeStaging>,
 }
 
 /// A row-prefix view of `t` (same buffer, leading dimension shrunk to `m`).
@@ -491,13 +508,21 @@ impl PrefillMoeScratch {
         // the affine route's staging is one row each (~0.6 GB less at a
         // 4096-row chunk).
         let slots = if dims.gguf_down_cols.is_some() { 1 } else { s_total };
+        let host_moe = ctx.has_host_spill_memory() && crate::cpu_moe::enabled();
+        let alloc = |shape: &[usize], dt: DType| {
+            if host_moe {
+                Tensor::zeros_host(ctx, shape, dt)
+            } else {
+                Tensor::zeros(ctx, shape, dt)
+            }
+        };
         Ok(Self {
             router_logits: Tensor::zeros(ctx, &[m, e], bf)?,
-            shared_out: Tensor::zeros(ctx, &[m, h], bf)?,
-            shared_gate: Tensor::zeros(ctx, &[m], bf)?,
-            indices: Tensor::zeros(ctx, &[m, k], u32t)?,
+            shared_out: alloc(&[m, h], bf)?,
+            shared_gate: alloc(&[m], bf)?,
+            indices: alloc(&[m, k], u32t)?,
             slots: Tensor::zeros(ctx, &[m, k], u32t)?,
-            scores: Tensor::zeros(ctx, &[m, k], DType::F32)?,
+            scores: alloc(&[m, k], DType::F32)?,
             counts: Tensor::zeros(ctx, &[e], u32t)?,
             cursors: Tensor::zeros(ctx, &[e], u32t)?,
             offsets: Tensor::zeros(ctx, &[e + 1], u32t)?,
@@ -523,6 +548,11 @@ impl PrefillMoeScratch {
                 None
             },
             route: quant::MoeRoute::Grouped(alloc_tile),
+            cpu_staging: if host_moe {
+                Some(crate::cpu_moe::CpuMoeStaging::new_prefill(ctx, m, h)?)
+            } else {
+                None
+            },
         })
     }
 
@@ -573,6 +603,7 @@ impl PrefillMoeScratch {
             tile,
             route,
             gguf: self.gguf.clone(),
+            cpu_staging: self.cpu_staging.as_ref().map(|s| s.chunk(m)).transpose()?,
         })
     }
 }
@@ -1141,6 +1172,35 @@ fn gguf_decode_moe(
     router_select_decode(ctx, pass, dims, &ms.router_logits, &ms.indices, &ms.scores)?;
     silu_mul_bf16(ctx, pass, io.mlp_gate, io.mlp_up, io.mlp_act)?;
     pass.level_barrier(&[&ms.indices, &ms.scores, io.mlp_act])?;
+    if let (Some(runner), Some(st)) = (&moe_w.cpu_moe, &ms.cpu_staging)
+        && moe_w.slot_of.is_none()
+    {
+        linear_gemv(ctx, pass, &shared.down_proj, io.mlp_act, &ms.shared_out)?;
+        copy_words(ctx, pass, io.x, &st.x)?;
+        pass.level_barrier(&[&ms.shared_out, &st.x])?;
+        let (seq, cancel) = runner.enqueue(
+            1,
+            dims.hidden,
+            inter,
+            k,
+            dims.num_experts,
+            expert_part(&moe_w.expert_gate)?,
+            expert_part(&moe_w.expert_up)?,
+            expert_part(&moe_w.expert_down)?,
+            &st.x,
+            &ms.indices,
+            &ms.scores,
+            &ms.shared_out,
+            &ms.shared_gate,
+            false,
+            &st.out,
+        );
+        pass.on_abandon(cancel);
+        pass.signal_event(&runner.routed, seq)?;
+        pass.wait_event(&runner.ready, seq)?;
+        pass.set_milestone(&runner.ready, seq);
+        return copy_words(ctx, pass, &st.out, io.out);
+    }
     let slots = match &moe_w.slot_of {
         Some(table) => {
             resolve_experts(pass, moe_w, &ms.indices, k)?;
@@ -1236,6 +1296,34 @@ fn gguf_prefill_moe(
         expert_part(&moe_w.expert_up)?,
         expert_part(&moe_w.expert_down)?,
     );
+    if let (Some(runner), Some(st)) = (&moe_w.cpu_moe, &ms.cpu_staging)
+        && moe_w.slot_of.is_none()
+    {
+        copy_words(ctx, pass, io.x, &st.x)?;
+        pass.level_barrier(&[&ms.shared_out, &st.x])?;
+        let (seq, cancel) = runner.enqueue(
+            m,
+            dims.hidden,
+            inter,
+            k,
+            dims.num_experts,
+            gate,
+            up,
+            down,
+            &st.x,
+            &ms.indices,
+            &ms.scores,
+            &ms.shared_out,
+            &ms.shared_gate,
+            true,
+            &st.out,
+        );
+        pass.on_abandon(cancel);
+        pass.signal_event(&runner.routed, seq)?;
+        pass.wait_event(&runner.ready, seq)?;
+        pass.set_milestone(&runner.ready, seq);
+        return copy_words(ctx, pass, &st.out, io.out);
+    }
     if let Some(sc) = &ms.gguf
         && qwen_gguf::use_verify_grouped_moe(ctx)
         && (2..=4).contains(&m)

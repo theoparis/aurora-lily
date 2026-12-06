@@ -1174,6 +1174,7 @@ struct Load<'a> {
     m: &'a Mapped,
     cfg: &'a Qwen4ExpConfig,
     expert_cache: Option<&'a ExpertCache>,
+    cpu_moe: Option<std::rc::Rc<crate::cpu_moe::CpuMoeRunner>>,
 }
 
 impl Load<'_> {
@@ -1415,6 +1416,16 @@ impl Load<'_> {
                     None,
                 ),
             };
+        let cpu_moe = if slot_of.is_none()
+            && expert_gate
+                .gguf()
+                .and_then(|g| g.parts.first())
+                .is_some_and(|p| !p.t.is_in_vram())
+        {
+            self.cpu_moe.clone()
+        } else {
+            None
+        };
         let w = Box::new(MoeWeights {
             gate: small_weight(self.ctx, self.g, &n("ffn_gate_inp"))?,
             expert_gate,
@@ -1422,6 +1433,7 @@ impl Load<'_> {
             expert_down,
             slot_of,
             cache,
+            cpu_moe,
             shared: MlpWeights {
                 gate_proj: gate_up_proj.view_rows(0, i)?,
                 up_proj: gate_up_proj.view_rows(i, i)?,
@@ -2720,12 +2732,23 @@ pub fn load(
         None => None,
     };
 
+    let cpu_moe = if ctx.has_host_spill_memory()
+        && vram_plan.host_expert_from.is_some()
+        && expert_cache.is_none()
+        && crate::cpu_moe::enabled()
+    {
+        Some(std::rc::Rc::new(crate::cpu_moe::CpuMoeRunner::new(ctx)?))
+    } else {
+        None
+    };
+
     let l = Load {
         ctx,
         g: &g,
         m: &mapped,
         cfg: config,
         expert_cache: expert_cache.as_ref(),
+        cpu_moe,
     };
     let cached_trunk = expert_cache.is_some();
     let mut layers = Vec::with_capacity(config.num_hidden_layers);

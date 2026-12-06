@@ -18,6 +18,8 @@ pub mod ane_hwx;
 pub mod chat;
 pub mod config;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod cpu_moe;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod engine;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod generate;

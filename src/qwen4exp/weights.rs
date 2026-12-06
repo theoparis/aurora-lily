@@ -718,6 +718,7 @@ fn load_ffn(
         expert_down,
         slot_of,
         cache: cache_link,
+        cpu_moe: None,
         shared,
         shared_gate,
     }))
